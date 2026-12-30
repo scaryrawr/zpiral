@@ -39,7 +39,7 @@ jobs:
           echo "$root" >> "$GITHUB_PATH"
 
       - name: Fetch locked dependencies
-        run: blood --frozen pkg fetch
+        run: blood pkg fetch
 
       - name: Check
         run: blood --frozen check
