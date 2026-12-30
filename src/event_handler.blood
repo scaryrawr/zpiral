@@ -1,0 +1,424 @@
+namespace zpiral
+
+/// Tracks the state of a configured touch event across frames.
+pub struct EventState {
+    /// The event configuration from the config file.
+    pub config: TouchEvent,
+    /// The event criteria is currently being met (gesture is in progress).
+    pub is_active: bool,
+    /// The last time the event was triggered (for cooldown management).
+    pub last_run: Option<f64>,
+    /// How many consecutive frames have matched this gesture.
+    pub consecutive_frames: i32
+}
+
+pub fn EventState.init(move config: TouchEvent) -> EventState {
+    EventState {
+        config,
+        is_active: false,
+        last_run: .None,
+        consecutive_frames: 0
+    }
+}
+
+/// Reset the state for a new gesture detection attempt.
+pub fn EventState.reset(mut event: EventState) {
+    event.is_active = false
+    event.consecutive_frames = 0
+}
+
+/// The subset of a contact frame that gesture detection needs.
+@derive(Copy)
+pub struct Motion {
+    pub vx: f32,
+    pub vy: f32,
+    pub size: f32
+}
+
+pub fn Motion.from_finger(finger: Finger) -> Motion {
+    let velocity = finger.normalized.velocity
+    Motion { vx: velocity.x, vy: velocity.y, size: finger.size }
+}
+
+@derive(Copy)
+struct DirectionCounts {
+    left: u32,
+    right: u32,
+    up: u32,
+    down: u32
+}
+
+fn DirectionCounts.for_gesture(counts: DirectionCounts, gesture: Gesture) -> u32 {
+    match gesture {
+        .SwipeLeft => counts.left,
+        .SwipeRight => counts.right,
+        .SwipeUp => counts.up,
+        .SwipeDown => counts.down
+    }
+}
+
+pub const MAX_PENDING_TRIGGERS: u64 = 64
+pub const COMMAND_TIMEOUT_NS: u64 = 10_000_000_000
+
+fn same_threshold(a: Option<f32>, b: Option<f32>) -> bool {
+    match a {
+        Option.Some(left) => match b {
+            Option.Some(right) => left == right,
+            Option.None => false
+        },
+        Option.None => match b {
+            Option.Some(_) => false,
+            Option.None => true
+        }
+    }
+}
+
+fn find_threshold(thresholds: Vec<Option<f32>>, threshold: Option<f32>) -> Option<u64> {
+    for i in 0..thresholds.len() {
+        if same_threshold(thresholds[i], threshold) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// State shared between the CoreFoundation run loop and main.
+pub struct State {
+    pub events: Vec<EventState>,
+    pub pending: Vec<u64>,
+    pub motions: Vec<Motion>,
+    thresholds: Vec<Option<f32>>,
+    groups: Vec<u64>,
+    counts: Vec<DirectionCounts>
+}
+
+pub fn State.init(move events: Vec<EventState>) -> State {
+    let thresholds: Vec<Option<f32>> = []
+    let groups: Vec<u64> = []
+    for i in 0..events.len() {
+        let threshold = events[i].config.finger_size_threshold
+        let group = match find_threshold(thresholds, threshold) {
+            Option.Some(existing) => existing,
+            Option.None => {
+                let created = thresholds.len()
+                thresholds.push(threshold)
+                created
+            }
+        }
+        groups.push(group)
+    }
+    let counts = Vec.filled<DirectionCounts>(thresholds.len(), DirectionCounts { left: 0, right: 0, up: 0, down: 0 })
+    State {
+        events,
+        pending: Vec.with_capacity<u64>(MAX_PENDING_TRIGGERS),
+        motions: Vec.with_capacity<Motion>(8),
+        thresholds,
+        groups,
+        counts
+    }
+}
+
+fn motion_meets_size_threshold(threshold: Option<f32>, motion: Motion) -> bool {
+    match threshold {
+        Option.Some(minimum) => motion.size >= minimum,
+        Option.None => true
+    }
+}
+
+fn count_motions(threshold: Option<f32>, motions: [Motion]) -> DirectionCounts {
+    let counts = DirectionCounts { left: 0, right: 0, up: 0, down: 0 }
+    for motion in motions {
+        if !motion_meets_size_threshold(threshold, motion) {
+            continue
+        }
+        if motion.vx < -1.0 { counts.left += 1 }
+        if motion.vx > 1.0 { counts.right += 1 }
+        if motion.vy > 1.0 { counts.up += 1 }
+        if motion.vy < -1.0 { counts.down += 1 }
+    }
+    counts
+}
+
+/// Processes one touch frame for every configured event, queuing triggered event indices.
+pub fn State.process_frame(mut state: State, timestamp: f64) -> bool {
+    for g in 0..state.thresholds.len() {
+        let counts = count_motions(state.thresholds[g], state.motions.view_of())
+        state.counts[g] = counts
+    }
+
+    let triggered = false
+    for i in 0..state.events.len() {
+        if state.events[i].last_run is .Some(last_run) {
+            let cooldown = match state.events[i].config.cooldown {
+                .Some(cooldown) => cooldown,
+                .None => 0.3
+            }
+            if (timestamp - last_run) < cooldown {
+                continue
+            }
+        }
+
+        let fingers_meeting_threshold = DirectionCounts.for_gesture(state.counts[state.groups[i]], state.events[i].config.gesture)
+        if fingers_meeting_threshold == state.events[i].config.num_fingers {
+            state.events[i].is_active = true
+            state.events[i].consecutive_frames += 1
+        } else {
+            state.events[i].reset()
+        }
+
+        // Only trigger after seeing the gesture for multiple consecutive frames.
+        if state.events[i].consecutive_frames > 2 {
+            state.events[i].last_run = .Some(timestamp)
+            state.events[i].reset()
+            if !state.pending.contains(i) && state.pending.len() < MAX_PENDING_TRIGGERS {
+                state.pending.push(i)
+                triggered = true
+            }
+        }
+    }
+    triggered
+}
+
+/// Execute the command associated with a detected gesture via the user's shell.
+pub fn trigger_event(command: str, shell: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let process = std.sys.command(shell)
+    process.args = ["-c", command.clone()]
+    process.stdout = .Inherit
+    process.stderr = .Inherit
+    std.sys.timeout(mut process, COMMAND_TIMEOUT_NS)
+    let _ = std.sys.Process.run(process)?
+}
+
+/// Callback entry point invoked by MultitouchSupport on its input thread.
+/// Returning 0 lets the system recognizer see the frame as well.
+@c_fn("zpiral_touch_callback")
+pub fn touch_callback(_device: u64, fingers: Option<std.ffi.Ptr<Finger>>, count: i32, timestamp: f64, _frame: i32, context: u64) -> i32 {
+    provide { std.Unsafe } {
+        if context == 0 {
+            return 0
+        }
+        while true {
+            let attempt = std.hot.try_with_box_mut<State, ()>(context) { mut state =>
+                state.motions.clear()
+                let finger_count: u64 = if count > 0 { count.to_u64() } else { 0u64 }
+                if fingers is .Some(ptr) {
+                    for i in 0..finger_count {
+                        state.motions.push(Motion.from_finger(ptr.read_at(i)))
+                    }
+                }
+                let _ = state.process_frame(timestamp)
+            }
+            if attempt is .Some(_) {
+                break
+            }
+        }
+    }
+    0
+}
+
+priv fn create_mock_finger_sized(x_vel: f32, y_vel: f32, size: f32) -> Finger {
+    Finger {
+        frame: 0,
+        timestamp: 0.0,
+        identifier: 0,
+        state: 0,
+        finger_number: 0,
+        hand_id: 0,
+        normalized: MtReadout {
+            point: MtPoint { x: 0.0, y: 0.0 },
+            velocity: MtPoint { x: x_vel, y: y_vel }
+        },
+        size: size,
+        pressure: 0,
+        angle: 0.0,
+        major_axis: 0.0,
+        minor_axis: 0.0,
+        absolute_vector: MtReadout {
+            point: MtPoint { x: 0.0, y: 0.0 },
+            velocity: MtPoint { x: 0.0, y: 0.0 }
+        },
+        unknown: [0, 0],
+        z_density: 0.0
+    }
+}
+
+priv fn create_mock_motion(x_vel: f32, y_vel: f32, size: f32) -> Motion {
+    Motion { vx: x_vel, vy: y_vel, size: size }
+}
+
+priv fn create_test_event_state(gesture: Gesture, num_fingers: u32) -> EventState {
+    let config = TouchEvent {
+        gesture: gesture,
+        num_fingers: num_fingers,
+        command: "echo 'test'",
+        cooldown: .Some(0.1),
+        finger_size_threshold: .None
+    }
+    EventState.init(move config)
+}
+
+test "Motion.from_finger extracts velocity and size" {
+    let finger = create_mock_finger_sized(-2.0, 1.5, 0.7)
+    let motion = Motion.from_finger(finger)
+    assert motion.vx == -2.0
+    assert motion.vy == 1.5
+    assert motion.size == 0.7
+}
+
+test "SwipeLeft gesture detection" {
+    let motions: [Motion; 3] = [
+        create_mock_motion(-2.0, 0.0, 0.0),
+        create_mock_motion(-1.5, 0.1, 0.0),
+        create_mock_motion(0.5, 0.0, 0.0)
+    ]
+    let counts = count_motions(.None, motions)
+    assert DirectionCounts.for_gesture(counts, .SwipeLeft) == 2
+}
+
+test "SwipeRight gesture detection" {
+    let motions: [Motion; 3] = [
+        create_mock_motion(1.5, 0.0, 0.0),
+        create_mock_motion(2.0, -0.1, 0.0),
+        create_mock_motion(-0.5, 0.0, 0.0)
+    ]
+    let counts = count_motions(.None, motions)
+    assert DirectionCounts.for_gesture(counts, .SwipeRight) == 2
+}
+
+test "SwipeUp gesture detection" {
+    let motions: [Motion; 4] = [
+        create_mock_motion(0.0, 1.5, 0.0),
+        create_mock_motion(0.1, 2.0, 0.0),
+        create_mock_motion(-0.1, 1.2, 0.0),
+        create_mock_motion(0.0, 0.5, 0.0)
+    ]
+    let counts = count_motions(.None, motions)
+    assert DirectionCounts.for_gesture(counts, .SwipeUp) == 3
+}
+
+test "SwipeDown gesture detection" {
+    let motions: [Motion; 2] = [
+        create_mock_motion(0.0, -1.5, 0.0),
+        create_mock_motion(0.0, 0.5, 0.0)
+    ]
+    let counts = count_motions(.None, motions)
+    assert DirectionCounts.for_gesture(counts, .SwipeDown) == 1
+}
+
+test "Consecutive frames triggering" {
+    let event_state = create_test_event_state(.SwipeLeft, 1)
+    event_state.is_active = true
+    event_state.consecutive_frames = 2
+    assert event_state.consecutive_frames <= 2
+    event_state.consecutive_frames += 1
+    assert event_state.consecutive_frames > 2
+}
+
+test "process_frame queues a triggered event after three matching frames" {
+    let state = State.init([create_test_event_state(.SwipeLeft, 1)])
+    state.motions.push(create_mock_motion(-2.0, 0.0, 0.0))
+    assert !state.process_frame(1.0)
+    assert !state.process_frame(1.1)
+    assert state.process_frame(1.2)
+    assert state.pending.len() == 1
+    assert state.pending[0] == 0
+    assert state.events[0].last_run == .Some(1.2)
+    assert state.events[0].consecutive_frames == 0
+}
+
+test "process_frame respects cooldown" {
+    let state = State.init([create_test_event_state(.SwipeLeft, 1)])
+    state.motions.push(create_mock_motion(-2.0, 0.0, 0.0))
+    assert !state.process_frame(1.0)
+    assert !state.process_frame(1.1)
+    assert state.process_frame(1.2)
+    let _ = std.mem.take(mut state.pending)
+    assert !state.process_frame(1.25)
+    assert !state.process_frame(1.26)
+    assert !state.process_frame(1.27)
+    assert state.pending.is_empty()
+    assert !state.process_frame(1.4)
+    assert !state.process_frame(1.5)
+    assert state.process_frame(1.6)
+    assert state.pending.len() == 1
+}
+
+test "finger size threshold filters small contacts" {
+    let motions: [Motion; 3] = [
+        create_mock_motion(-2.0, 0.0, 0.2),
+        create_mock_motion(-2.0, 0.0, 0.8),
+        create_mock_motion(-2.0, 0.0, 0.5)
+    ]
+    let counts = count_motions(.Some(0.5), motions)
+    assert DirectionCounts.for_gesture(counts, .SwipeLeft) == 2
+}
+
+test "process_frame isolates events by gesture and threshold group" {
+    let events: Vec<EventState> = []
+    events.push(EventState.init(TouchEvent {
+        num_fingers: 1,
+        gesture: .SwipeLeft,
+        command: "echo left-strict",
+        finger_size_threshold: .Some(0.5),
+        cooldown: .None
+    }))
+    events.push(EventState.init(TouchEvent {
+        num_fingers: 1,
+        gesture: .SwipeLeft,
+        command: "echo left-any",
+        finger_size_threshold: .None,
+        cooldown: .None
+    }))
+    events.push(EventState.init(TouchEvent {
+        num_fingers: 1,
+        gesture: .SwipeRight,
+        command: "echo right-any",
+        finger_size_threshold: .None,
+        cooldown: .None
+    }))
+    let state = State.init(move events)
+    state.motions.push(create_mock_motion(-2.0, 0.0, 0.2))
+    state.motions.push(create_mock_motion(2.0, 0.0, 0.8))
+    assert !state.process_frame(1.0)
+    assert !state.process_frame(1.1)
+    assert state.process_frame(1.2)
+    assert state.pending.len() == 2
+    assert state.pending[0] == 1
+    assert state.pending[1] == 2
+}
+
+test "process_frame bounds and coalesces pending triggers" {
+    let events: Vec<EventState> = []
+    for _ in 0..70 {
+        events.push(create_test_event_state(.SwipeLeft, 1))
+    }
+    let state = State.init(move events)
+    state.motions.push(create_mock_motion(-2.0, 0.0, 0.0))
+    assert !state.process_frame(1.0)
+    assert !state.process_frame(1.1)
+    assert state.process_frame(1.2)
+    assert state.pending.len() == 64
+    // A duplicate trigger for an already queued event is coalesced.
+    state.events[0].last_run = .None
+    assert !state.process_frame(1.3)
+    assert !state.process_frame(1.4)
+    assert !state.process_frame(1.5)
+    assert state.pending.len() == 64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn process_frame_budgeted(mut state: State, timestamp: f64) -> bool {
+    state.process_frame(timestamp)
+}
+
+test "process_frame allocates zero heap in steady state" {
+    let state = State.init([create_test_event_state(.SwipeLeft, 1)])
+    state.motions.push(create_mock_motion(-2.0, 0.0, 0.0))
+    assert !process_frame_budgeted(mut state, 1.0)
+    assert !process_frame_budgeted(mut state, 1.1)
+    assert process_frame_budgeted(mut state, 1.2)
+}
+
+test "touch_callback returns pass-through status" {
+    assert touch_callback(0, .None, 0, 0.0, 0, 0) == 0
+}

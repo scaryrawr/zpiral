@@ -6,35 +6,37 @@ Work in progress.
 
 ## Configuration
 
-The configuration is a TOML file that defaults to `$XDG_CONFIG_HOME/.config/zpiral/zpiral.toml` and falls back to `~/.config/zpiral/zpiral.toml`.
+The configuration is a TOML file at `$XDG_CONFIG_HOME/zpiral/zpiral.toml` when `XDG_CONFIG_HOME` is set, and falls back to `~/.config/zpiral/zpiral.toml`.
 
 It is an array of "events".
 
 You register a script/command to be ran when a gesture is detected.
 
-```zig
-pub const TouchEvent = struct {
-    pub const Gesture = enum {
-        SwipeUp,
-        SwipeDown,
-        SwipeLeft,
-        SwipeRight,
-    };
-    /// Number of fingers required in the gesture
-    num_fingers: u32,
-    /// Gesture to trigger the command.
-    gesture: Gesture,
-    /// Command to run when the event is triggered.
-    command: []const u8,
-    /// Threshold size for finger to be considered.
-    finger_size_threshold: ?f32,
-    /// The cooldown time in seconds for event to trigger again
-    cooldown: ?f64,
-};
+```blood
+@derive(Copy, Eq, Show)
+pub enum Gesture {
+    SwipeUp,
+    SwipeDown,
+    SwipeLeft,
+    SwipeRight
+}
 
-pub const Config = struct {
-    events: []const TouchEvent,
-};
+pub struct TouchEvent {
+    /// Number of fingers required in the gesture
+    pub num_fingers: u32,
+    /// Gesture to trigger the command.
+    pub gesture: Gesture,
+    /// Command to run when the event is triggered.
+    pub command: str,
+    /// Minimum normalized finger size to be considered.
+    pub finger_size_threshold: Option<f32>,
+    /// The cooldown time in seconds for event to trigger again
+    pub cooldown: Option<f64>
+}
+
+pub struct Config {
+    pub events: Vec<TouchEvent>
+}
 ```
 
 ### Aerospace Example
@@ -59,4 +61,21 @@ command = 'aerospace workspace --wrap-around prev'
 brew install scaryrawr/formulae/zpiral
 # After setting up your config file
 brew services start zpiral
+```
+
+## Development
+
+Requires [Blood](https://github.com/anomalyco/blood) 0.0.28.
+
+```bash
+blood pkg fetch
+blood check
+blood test
+blood build
+```
+
+Hardware-dependent MultitouchSupport integration tests are opt-in:
+
+```bash
+ZPIRAL_HARDWARE_TESTS=1 blood test --tag hardware
 ```

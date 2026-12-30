@@ -1,0 +1,291 @@
+namespace zpiral
+
+@derive(Copy, Eq, Show)
+pub enum Gesture {
+    SwipeUp,
+    SwipeDown,
+    SwipeLeft,
+    SwipeRight
+}
+
+pub struct TouchEvent {
+    /// Number of fingers required in the gesture
+    pub num_fingers: u32,
+    /// Gesture to trigger the command.
+    pub gesture: Gesture,
+    /// Command to run when the event is triggered.
+    pub command: str,
+    /// Minimum normalized finger size to be considered.
+    pub finger_size_threshold: Option<f32>,
+    /// The cooldown time in seconds for event to trigger again
+    pub cooldown: Option<f64>
+}
+
+pub struct Config {
+    pub events: Vec<TouchEvent>
+}
+
+pub struct Error {
+    pub message: str
+}
+
+priv const MAX_FINGERS: u32 = 32
+
+priv fn optional_number(value: toml.Value, key: str, index: u64) -> Option<f64> fails { Error } {
+    let .Some(field) = toml.Value.get(value, key) else { return .None }
+    let number = match field {
+        .Float { v } => v,
+        .Int { v } => v.to_f64(),
+        _ => { fail Error { message: "event $index: '$key' must be a number" } }
+    }
+    if !std.f64.is_finite(number) || number < 0.0 {
+        fail Error { message: "event $index: '$key' must be a finite non-negative number" }
+    }
+    .Some(number)
+}
+
+priv fn parse_event(value: toml.Value, index: u64) -> TouchEvent fails { Error } {
+    let .Some(raw_num_fingers) = toml.Value.get_int(value, "num_fingers") else {
+        fail Error { message: "event $index: missing integer 'num_fingers'" }
+    }
+    if raw_num_fingers < 1 || raw_num_fingers > MAX_FINGERS.to_i64() {
+        fail Error { message: "event $index: 'num_fingers' must be between 1 and $MAX_FINGERS" }
+    }
+    let num_fingers = raw_num_fingers.to_u32()
+
+    let .Some(gesture_name) = toml.Value.get_str(value, "gesture") else {
+        fail Error { message: "event $index: missing string 'gesture'" }
+    }
+    let gesture = match gesture_name {
+        "SwipeUp" => Gesture.SwipeUp,
+        "SwipeDown" => Gesture.SwipeDown,
+        "SwipeLeft" => Gesture.SwipeLeft,
+        "SwipeRight" => Gesture.SwipeRight,
+        _ => { fail Error { message: "event $index: unknown gesture '$gesture_name'" } }
+    }
+
+    let .Some(command) = toml.Value.get_str(value, "command") else {
+        fail Error { message: "event $index: missing string 'command'" }
+    }
+
+    let finger_size_threshold: Option<f32> = match optional_number(value, "finger_size_threshold", index)? {
+        Option.Some(threshold) => {
+            let converted = threshold.to_f32()
+            if !std.f32.is_finite(converted) {
+                fail Error { message: "event $index: 'finger_size_threshold' is out of range" }
+            }
+            Option.Some(converted)
+        },
+        Option.None => Option.None
+    }
+    let cooldown = optional_number(value, "cooldown", index)?
+
+    TouchEvent { num_fingers, gesture, command, finger_size_threshold, cooldown }
+}
+
+pub fn load_config(config_str: str) -> Config fails { Error } {
+    let doc = toml.parse(config_str) catch {
+        toml.Error { line, col, msg } => {
+            fail Error { message: "TOML parse error at $line:$col: $msg" }
+        }
+    }
+    let .Some(values) = toml.Value.get_array(doc, "events") else {
+        fail Error { message: "missing or invalid 'events' array" }
+    }
+    let events: Vec<TouchEvent> = []
+    for i in 0..values.len() {
+        events.push(parse_event(values[i], i)?)
+    }
+    Config { events }
+}
+
+priv fn usable_absolute_path(value: Option<str>) -> Option<str> {
+    if value is .Some(path) {
+        if !path.is_empty() && std.path.is_abs(path) {
+            return .Some(path.clone())
+        }
+    }
+    .None
+}
+
+priv fn get_config_home() -> str needs { std.sys.Env } fails { Error } {
+    if usable_absolute_path(std.sys.Env.var("XDG_CONFIG_HOME")) is .Some(config_home) {
+        return config_home
+    }
+    if usable_absolute_path(std.sys.Env.var("HOME")) is .Some(home) {
+        return std.path.join(home, ".config")
+    }
+    fail Error { message: "cannot determine config directory: set an absolute XDG_CONFIG_HOME or HOME" }
+}
+
+priv fn get_config_path() -> str needs { std.sys.Env } fails { Error } {
+    let config_home = get_config_home()?
+    std.path.join(std.path.join(config_home, "zpiral"), "zpiral.toml")
+}
+
+pub fn load_config_file() -> Config needs { std.sys.Env, std.sys.Fs } fails { Error, std.sys.IoError, std.Malformed } {
+    let filename = get_config_path()?
+    let content = std.sys.Fs.read_text(filename)?
+    load_config(content)?
+}
+
+test "should be able to get a config path" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.unset("XDG_CONFIG_HOME")
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        let config_path = get_config_path()?
+        assert config_path == "/home/tester/.config/zpiral/zpiral.toml"
+    }
+}
+
+test "should use XDG_CONFIG_HOME when set" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/tmp/config-home")
+        let config_path = get_config_path()?
+        assert config_path == "/tmp/config-home/zpiral/zpiral.toml"
+    }
+}
+
+test "should ignore empty or relative XDG_CONFIG_HOME" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "")
+        assert get_config_path()? == "/home/tester/.config/zpiral/zpiral.toml"
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "relative/config")
+        assert get_config_path()? == "/home/tester/.config/zpiral/zpiral.toml"
+    }
+}
+
+test "should reject a relative or missing HOME" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.unset("XDG_CONFIG_HOME")
+        std.sys.Env.Test.set("HOME", "relative-home")
+        let parsed = try get_config_path()
+        assert parsed.is_err()
+        std.sys.Env.Test.unset("HOME")
+        let missing = try get_config_path()
+        assert missing.is_err()
+    }
+}
+
+test "should parse single event" {
+    let config_str = """
+[[events]]
+num_fingers = 2
+gesture = 'SwipeUp'
+command = 'echo Up'
+"""
+    let config = load_config(config_str)?
+    assert config.events.len() == 1
+    assert config.events[0].num_fingers == 2
+    assert config.events[0].gesture == Gesture.SwipeUp
+    assert config.events[0].command == "echo Up"
+    assert config.events[0].finger_size_threshold is .None
+    assert config.events[0].cooldown is .None
+}
+
+test "should parse multiple event" {
+    let config_str = """
+[[events]]
+num_fingers = 2
+gesture = 'SwipeUp'
+command = 'echo Up'
+
+[[events]]
+num_fingers = 3
+gesture = 'SwipeLeft'
+command = 'echo Left'
+cooldown = 0.5
+finger_size_threshold = 18.5
+"""
+    let config = load_config(config_str)?
+    assert config.events.len() == 2
+    assert config.events[0].num_fingers == 2
+    assert config.events[0].gesture == Gesture.SwipeUp
+    assert config.events[1].num_fingers == 3
+    assert config.events[1].gesture == Gesture.SwipeLeft
+    assert config.events[1].cooldown == .Some(0.5)
+    assert config.events[1].finger_size_threshold == .Some(18.5)
+}
+
+test "should reject an unknown gesture" {
+    let config_str = """
+[[events]]
+num_fingers = 2
+gesture = 'SwipeDiagonal'
+command = 'echo nope'
+"""
+    let parsed = try load_config(config_str)
+    assert parsed.is_err()
+}
+
+test "should reject malformed TOML" {
+    let parsed = try load_config("[[events]\nnum_fingers = 2")
+    assert parsed.is_err()
+}
+
+test "should reject an invalid optional number" {
+    let config_str = """
+[[events]]
+num_fingers = 2
+gesture = 'SwipeUp'
+command = 'echo Up'
+cooldown = 'soon'
+"""
+    let parsed = try load_config(config_str)
+    assert parsed.is_err()
+}
+
+test "should reject zero or excessive finger counts" {
+    let zero = """
+[[events]]
+num_fingers = 0
+gesture = 'SwipeUp'
+command = 'echo bad'
+"""
+    let too_many = """
+[[events]]
+num_fingers = 33
+gesture = 'SwipeUp'
+command = 'echo bad'
+"""
+    let p0 = try load_config(zero)
+    assert p0.is_err()
+    let p33 = try load_config(too_many)
+    assert p33.is_err()
+}
+
+test "should reject negative or non-finite optional numbers" {
+    let negative = """
+[[events]]
+num_fingers = 2
+gesture = 'SwipeUp'
+command = 'echo bad'
+cooldown = -0.1
+"""
+    let infinite = """
+[[events]]
+num_fingers = 2
+gesture = 'SwipeUp'
+command = 'echo bad'
+cooldown = inf
+"""
+    let nan = """
+[[events]]
+num_fingers = 2
+gesture = 'SwipeUp'
+command = 'echo bad'
+finger_size_threshold = nan
+"""
+    let negative_threshold = """
+[[events]]
+num_fingers = 2
+gesture = 'SwipeUp'
+command = 'echo bad'
+finger_size_threshold = -1.0
+"""
+    assert (try load_config(negative)).is_err()
+    assert (try load_config(infinite)).is_err()
+    assert (try load_config(nan)).is_err()
+    assert (try load_config(negative_threshold)).is_err()
+}
