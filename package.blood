@@ -1,0 +1,15 @@
+Package {
+    name: "zpiral"
+    entry: "zpiral.main"
+    toolchain: "0.0.28"
+    ffi: Ffi {
+        symbols: [
+            "zpiral_touch_callback",
+            "dlopen", "dlsym", "dlclose", "@indirect",
+            "CFRelease", "CFArrayGetCount", "CFArrayGetValueAtIndex",
+            "CFRunLoopRunInMode", "CFStringCreateWithCString"
+        ]
+        macos: Link { frameworks: ["CoreFoundation"] }
+    }
+    deps: [Dep { name: "toml", source: .Blood }]
+}

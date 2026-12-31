@@ -1,0 +1,130 @@
+namespace zpiral
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.Unsafe, MtDynamic, CoreFoundationSys } {
+        let config = load_config_file() catch {
+            Error { message } => {
+                std.sys.Stdio.eprintln("Error loading config: $message")
+                return 1
+            },
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("Error reading config $path: $kind")
+                return 1
+            },
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("Error loading config: invalid UTF-8")
+                return 1
+            }
+        }
+
+        let shell = std.sys.Env.var_non_empty("SHELL") ?? "/bin/sh"
+
+        let api = MtApi.load() catch {
+            NotFound { .. } => {
+                std.sys.Stdio.eprintln("Error: failed to load MultitouchSupport")
+                return 1
+            }
+        }
+        defer api.close()
+
+        let device_list = MTDeviceList.init(api) catch {
+            NotFound { .. } => {
+                std.sys.Stdio.eprintln("Error: failed to create multitouch device list")
+                return 1
+            }
+        }
+        defer device_list.release()
+
+        if device_list.count() == 0 {
+            std.sys.Stdio.eprintln("No multitouch devices found")
+            return 1
+        }
+
+
+        let Config { events } = move config
+        let commands: Vec<str> = []
+        let states: Vec<EventState> = []
+        for event in move events {
+            commands.push(event.command.clone())
+            states.push(EventState.init(move event))
+        }
+
+        let box_id = std.hot.box_new_shared<State>(State.init(move states))
+        defer std.hot.box_drop<State>(box_id)
+
+        // Default device on MacBooks with the touch bar is the touch bar,
+        // so select what is hopefully the touchpad.
+        let largest_index: u64 = 0
+        let largest_dimensions = device_list.at(0).get_dimensions(api)
+        for i in 0..device_list.count() {
+            let dimensions = device_list.at(i).get_dimensions(api)
+            let largest_area = largest_dimensions.width.to_i64() * largest_dimensions.height.to_i64()
+            let area = dimensions.width.to_i64() * dimensions.height.to_i64()
+            if area > largest_area {
+                largest_index = i
+                largest_dimensions = dimensions
+            }
+        }
+
+        std.sys.Stdio.eprintln("Selected device with dimensions: ${largest_dimensions.width}x${largest_dimensions.height}")
+
+        let device = device_list.at(largest_index)
+        if !device.register_contact_frame_callback(api, box_id) {
+            std.sys.Stdio.eprintln("Failed to register contact callback")
+            return 1
+        }
+        defer device.unregister_contact_frame_callback(api)
+
+        if !device.start(api, 0) {
+            std.sys.Stdio.eprintln("Failed to start the multitouch device")
+            return 1
+        }
+        defer device.stop(api)
+
+        let run_loop_mode = CoreFoundationSys.string_create_with_cstring(.None, std.ffi.cstr_static("kCFRunLoopDefaultMode"), 0x0800_0100)
+        defer CoreFoundationSys.release(run_loop_mode)
+
+        let watched: Vec<std.sys.Signal> = [.Int, .Term, .Hup, .Quit]
+        let signal_watcher = std.sys.Signals.open(watched) catch {
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("Error installing signal handlers for $path: $kind")
+                return 1
+            }
+        }
+        defer std.sys.Signals.close(move signal_watcher) catch {
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("Error closing signal handlers for $path: $kind")
+            }
+        }
+
+        while true {
+            if (std.sys.Signals.try_recv(signal_watcher) catch { std.sys.IoError { .. } => .None }) is .Some(_) {
+                break
+            }
+            let _ = CoreFoundationSys.run_loop_run_in_mode(run_loop_mode, 0.02, false)
+            let pending: Vec<u64> = []
+            while true {
+                let attempt = std.hot.try_with_box_mut<State, Vec<u64>>(box_id) { mut state =>
+                    std.mem.take(mut state.pending)
+                }
+                if attempt is .Some(drained) {
+                    pending = drained
+                    break
+                }
+            }
+            for index in pending {
+                if index < commands.len() {
+                    trigger_event(commands[index], shell) catch {
+                        std.sys.IoError { path, kind } => {
+                            std.sys.Stdio.eprintln("Error triggering event for $path: $kind")
+                        },
+                        std.sys.Nonzero { output } => {
+                            std.sys.Stdio.eprintln("Event command exited with status ${output.status}")
+                        }
+                    }
+                }
+            }
+        }
+        0
+    }
+}

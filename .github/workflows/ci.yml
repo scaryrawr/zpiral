@@ -8,19 +8,52 @@ on:
     branches:
       - main
 
+permissions:
+  contents: read
+
 jobs:
   build:
-    runs-on: macos-latest
+    runs-on: macos-26
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
 
-      - name: Install Zig
-        run: brew update && brew install zig
+      - name: Install Blood
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=0.0.28
+          case "$(uname -m)" in
+            arm64) platform=macos-arm64; expected=67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1 ;;
+            *) echo "no prebuilt Blood compiler for $(uname -m)" >&2; exit 1 ;;
+          esac
+          root="$RUNNER_TEMP/blood"
+          mkdir -p "$root"
+          cd "$root"
+          archive="blood-${version}-${platform}.tar.gz"
+          base="https://github.com/anomalyco/blood/releases/download/v${version}"
+          curl -fsSL "$base/$archive" -o "$archive"
+          printf '%s  %s\n' "$expected" "$archive" | shasum -a 256 -c -
+          tar -xzf "$archive"
+          echo "$root" >> "$GITHUB_PATH"
 
-      - name: Build
-        run: zig build
+      - name: Fetch locked dependencies
+        run: blood pkg fetch
+
+      - name: Check
+        run: blood --frozen check
+
+      - name: Lint
+        run: blood --frozen lint
 
       - name: Run tests
-        run: zig build test
+        run: |
+          blood --frozen test
+          blood --frozen test --release
+
+      - name: Build
+        run: blood --frozen build
+
+      - name: Verify lockfile is unchanged
+        run: git diff --exit-code -- package.lock

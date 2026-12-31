@@ -1,0 +1,300 @@
+namespace zpiral
+
+/// Dimensions reported by the multitouch sensor.
+@repr(C)
+@derive(Copy)
+pub struct MTDimensions {
+    pub width: i32,
+    pub height: i32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct MtPoint {
+    pub x: f32,
+    pub y: f32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct MtReadout {
+    pub point: MtPoint,
+    pub velocity: MtPoint
+}
+
+/// One contact frame as delivered by the private MultitouchSupport framework.
+@repr(C)
+@derive(Copy)
+pub struct Finger {
+    pub frame: i32,
+    pub timestamp: f64,
+    pub identifier: i32,
+    pub state: i32,
+    pub finger_number: i32,
+    pub hand_id: i32,
+    pub normalized: MtReadout,
+    pub size: f32,
+    pub pressure: i32,
+    pub angle: f32,
+    pub major_axis: f32,
+    pub minor_axis: f32,
+    pub absolute_vector: MtReadout,
+    pub unknown: [i32; 2],
+    pub z_density: f32
+}
+
+/// CoreFoundation symbols used by the device list and the event loop.
+priv extern service CoreFoundationSys {
+    fn release(object: std.ffi.MutPtr<u8>) = "CFRelease"
+    fn array_count(array: std.ffi.MutPtr<u8>) -> i64 = "CFArrayGetCount"
+    fn array_get_value(array: std.ffi.MutPtr<u8>, index: i64) -> std.ffi.MutPtr<u8> = "CFArrayGetValueAtIndex"
+    fn run_loop_run_in_mode(mode: std.ffi.MutPtr<u8>, seconds: f64, return_after_source_handled: bool) -> i32 = "CFRunLoopRunInMode"
+    fn string_create_with_cstring(allocator: Option<std.ffi.MutPtr<u8>>, value: std.ffi.CStr, encoding: u32) -> std.ffi.MutPtr<u8> = "CFStringCreateWithCString"
+}
+
+/// MultitouchSupport is a private framework whose location varies across SDKs.
+/// Load it through dlopen/dlsym instead of linking a private framework search path.
+priv extern service MtDynamic {
+    fn open(path: std.ffi.CStr, flags: i32) -> Option<std.ffi.MutPtr<u8>> = "dlopen"
+    fn sym(handle: std.ffi.MutPtr<u8>, name: std.ffi.CStr) -> Option<std.ffi.MutPtr<u8>> = "dlsym"
+    fn close(handle: std.ffi.MutPtr<u8>) = "dlclose"
+
+    @indirect fn create_default(fp: u64) -> Option<std.ffi.MutPtr<u8>>
+    @indirect fn create_list(fp: u64) -> Option<std.ffi.MutPtr<u8>>
+    @indirect fn device_release(fp: u64, device: std.ffi.MutPtr<u8>)
+    @indirect fn device_start(fp: u64, device: std.ffi.MutPtr<u8>, mode: i32) -> i32
+    @indirect fn device_stop(fp: u64, device: std.ffi.MutPtr<u8>)
+    @indirect fn device_is_running(fp: u64, device: std.ffi.MutPtr<u8>) -> bool
+    @indirect fn register_callback(fp: u64, device: std.ffi.MutPtr<u8>, callback: std.ffi.CFn<fn(u64, Option<std.ffi.Ptr<Finger>>, i32, f64, i32, u64) -> i32>, context: u64) -> i32
+    @indirect fn unregister_callback(fp: u64, device: std.ffi.MutPtr<u8>, callback: std.ffi.CFn<fn(u64, Option<std.ffi.Ptr<Finger>>, i32, f64, i32, u64) -> i32>)
+    @indirect fn get_dimensions(fp: u64, device: std.ffi.MutPtr<u8>, mut width: i32, mut height: i32) -> i32
+    @indirect fn get_surface_dimensions(fp: u64, device: std.ffi.MutPtr<u8>, mut width: i32, mut height: i32) -> i32
+
+    @c_symbol("zpiral_touch_callback")
+    fn touch_callback_symbol() -> std.ffi.CFn<fn(u64, Option<std.ffi.Ptr<Finger>>, i32, f64, i32, u64) -> i32>
+}
+
+/// Resolved MultitouchSupport entry points, loaded once at startup.
+pub struct MtApi {
+    priv handle: std.ffi.MutPtr<u8>,
+    priv create_default_fp: u64,
+    priv create_list_fp: u64,
+    priv device_release_fp: u64,
+    priv device_start_fp: u64,
+    priv device_stop_fp: u64,
+    priv device_is_running_fp: u64,
+    priv register_callback_fp: u64,
+    priv unregister_callback_fp: u64,
+    priv get_dimensions_fp: u64,
+    priv get_surface_dimensions_fp: u64
+}
+
+priv fn load_symbol(handle: std.ffi.MutPtr<u8>, name: std.ffi.CStr) -> u64 needs { std.Unsafe, MtDynamic } fails { NotFound } {
+    let .Some(symbol) = MtDynamic.sym(handle, name) else { fail NotFound {} }
+    symbol.raw()
+}
+
+pub fn MtApi.load() -> MtApi needs { std.Unsafe, MtDynamic } fails { NotFound } {
+    let path = std.ffi.cstr_static("/System/Library/PrivateFrameworks/MultitouchSupport.framework/MultitouchSupport")
+    let .Some(handle) = MtDynamic.open(path, 2) else { fail NotFound {} }
+    errdefer MtDynamic.close(handle)
+    MtApi {
+        handle,
+        create_default_fp: load_symbol(handle, std.ffi.cstr_static("MTDeviceCreateDefault"))?,
+        create_list_fp: load_symbol(handle, std.ffi.cstr_static("MTDeviceCreateList"))?,
+        device_release_fp: load_symbol(handle, std.ffi.cstr_static("MTDeviceRelease"))?,
+        device_start_fp: load_symbol(handle, std.ffi.cstr_static("MTDeviceStart"))?,
+        device_stop_fp: load_symbol(handle, std.ffi.cstr_static("MTDeviceStop"))?,
+        device_is_running_fp: load_symbol(handle, std.ffi.cstr_static("MTDeviceIsRunning"))?,
+        register_callback_fp: load_symbol(handle, std.ffi.cstr_static("MTRegisterContactFrameCallbackWithRefcon"))?,
+        unregister_callback_fp: load_symbol(handle, std.ffi.cstr_static("MTUnregisterContactFrameCallback"))?,
+        get_dimensions_fp: load_symbol(handle, std.ffi.cstr_static("MTDeviceGetSensorDimensions"))?,
+        get_surface_dimensions_fp: load_symbol(handle, std.ffi.cstr_static("MTDeviceGetSensorSurfaceDimensions"))?
+    }
+}
+
+
+/// Return CoreFoundation's default run loop mode string.
+pub fn MtApi.close(api: MtApi) needs { std.Unsafe, MtDynamic } {
+    MtDynamic.close(api.handle)
+}
+
+pub struct MTDeviceList {
+    priv raw: std.ffi.MutPtr<u8>
+}
+
+pub fn MTDeviceList.init(api: MtApi) -> MTDeviceList needs { std.Unsafe, MtDynamic } fails { NotFound } {
+    let .Some(raw) = MtDynamic.create_list(api.create_list_fp) else { fail NotFound {} }
+    MTDeviceList { raw }
+}
+
+pub fn MTDeviceList.release(list: MTDeviceList) needs { CoreFoundationSys } {
+    CoreFoundationSys.release(list.raw)
+}
+
+pub fn MTDeviceList.count(list: MTDeviceList) -> u64 needs { CoreFoundationSys } {
+    let count = CoreFoundationSys.array_count(list.raw)
+    if count > 0 { count.to_u64() } else { 0u64 }
+}
+
+pub fn MTDeviceList.at(list: MTDeviceList, index: u64) -> MTDevice needs { CoreFoundationSys } {
+    assert index < MTDeviceList.count(list)
+    let raw = CoreFoundationSys.array_get_value(list.raw, index.to_i64())
+    MTDevice { raw }
+}
+
+pub struct MTDevice {
+    priv raw: std.ffi.MutPtr<u8>
+}
+
+priv fn MTDevice.init(api: MtApi) -> MTDevice needs { std.Unsafe, MtDynamic } fails { NotFound } {
+    let .Some(raw) = MtDynamic.create_default(api.create_default_fp) else { fail NotFound {} }
+    MTDevice { raw }
+}
+
+priv fn MTDevice.release(device: MTDevice, api: MtApi) needs { std.Unsafe, MtDynamic } {
+    MtDynamic.device_release(api.device_release_fp, device.raw)
+}
+
+priv fn MTDevice.is_running(device: MTDevice, api: MtApi) -> bool needs { std.Unsafe, MtDynamic } {
+    MtDynamic.device_is_running(api.device_is_running_fp, device.raw)
+}
+
+pub fn MTDevice.start(device: MTDevice, api: MtApi, mode: i32) -> bool needs { std.Unsafe, MtDynamic } {
+    MtDynamic.device_start(api.device_start_fp, device.raw, mode) == 0
+}
+
+pub fn MTDevice.stop(device: MTDevice, api: MtApi) needs { std.Unsafe, MtDynamic } {
+    MtDynamic.device_stop(api.device_stop_fp, device.raw)
+}
+
+pub fn MTDevice.register_contact_frame_callback(device: MTDevice, api: MtApi, context: u64) -> bool needs { std.Unsafe, MtDynamic } {
+    MtDynamic.register_callback(api.register_callback_fp, device.raw, MtDynamic.touch_callback_symbol(), context) != 0
+}
+
+pub fn MTDevice.unregister_contact_frame_callback(device: MTDevice, api: MtApi) needs { std.Unsafe, MtDynamic } {
+    MtDynamic.unregister_callback(api.unregister_callback_fp, device.raw, MtDynamic.touch_callback_symbol())
+}
+
+pub fn MTDevice.get_dimensions(device: MTDevice, api: MtApi) -> MTDimensions needs { std.Unsafe, MtDynamic } {
+    let width: i32 = 0
+    let height: i32 = 0
+    if MtDynamic.get_dimensions(api.get_dimensions_fp, device.raw, mut width, mut height) != 0 {
+        return MTDimensions { width: 0, height: 0 }
+    }
+    MTDimensions { width, height }
+}
+
+priv fn MTDevice.get_surface_dimensions(device: MTDevice, api: MtApi) -> MTDimensions needs { std.Unsafe, MtDynamic } {
+    let width: i32 = 0
+    let height: i32 = 0
+    if MtDynamic.get_surface_dimensions(api.get_surface_dimensions_fp, device.raw, mut width, mut height) != 0 {
+        return MTDimensions { width: 0, height: 0 }
+    }
+    MTDimensions { width, height }
+}
+
+priv fn hardware_tests_enabled() -> bool needs { std.sys.Env } {
+    std.sys.Env.var_non_empty("ZPIRAL_HARDWARE_TESTS") is .Some("1")
+}
+
+@tag("hardware")
+test "should be able to retrieve devices" {
+    provide { std.sys.Host, std.Unsafe, MtDynamic, CoreFoundationSys } {
+        if !hardware_tests_enabled() { return }
+        let api = MtApi.load()?
+        defer api.close()
+        let device_array = MTDeviceList.init(api)?
+        defer device_array.release()
+        let _ = device_array.count()
+    }
+}
+
+@tag("hardware")
+test "should be able to start array device" {
+    provide { std.sys.Host, std.Unsafe, MtDynamic, CoreFoundationSys } {
+        if !hardware_tests_enabled() { return }
+        let api = MtApi.load()?
+        defer api.close()
+        let device_array = MTDeviceList.init(api)?
+        defer device_array.release()
+        if device_array.count() == 0 { return }
+        let device = device_array.at(0)
+        {
+            assert device.start(api, 0)
+            defer device.stop(api)
+            assert device.is_running(api)
+        }
+        assert !device.is_running(api)
+    }
+}
+
+@tag("hardware")
+test "should be able to start default device" {
+    provide { std.sys.Host, std.Unsafe, MtDynamic, CoreFoundationSys } {
+        if !hardware_tests_enabled() { return }
+        let api = MtApi.load()?
+        defer api.close()
+        let device_array = MTDeviceList.init(api)?
+        defer device_array.release()
+        if device_array.count() == 0 { return }
+        let device = MTDevice.init(api)?
+        defer device.release(api)
+        {
+            assert device.start(api, 0)
+            defer device.stop(api)
+            assert device.is_running(api)
+        }
+        assert !device.is_running(api)
+    }
+}
+
+@tag("hardware")
+test "should be able to register fancy callback" {
+    provide { std.sys.Host, std.Unsafe, MtDynamic, CoreFoundationSys } {
+        if !hardware_tests_enabled() { return }
+        let api = MtApi.load()?
+        defer api.close()
+        let device_array = MTDeviceList.init(api)?
+        defer device_array.release()
+        if device_array.count() == 0 { return }
+        let device = MTDevice.init(api)?
+        defer device.release(api)
+        assert device.register_contact_frame_callback(api, 0)
+        device.unregister_contact_frame_callback(api)
+    }
+}
+
+@tag("hardware")
+test "should get device dimensions" {
+    provide { std.sys.Host, std.Unsafe, MtDynamic, CoreFoundationSys } {
+        if !hardware_tests_enabled() { return }
+        let api = MtApi.load()?
+        defer api.close()
+        let device_array = MTDeviceList.init(api)?
+        defer device_array.release()
+        if device_array.count() == 0 { return }
+        let device = MTDevice.init(api)?
+        defer device.release(api)
+        let dimensions = device.get_dimensions(api)
+        assert dimensions.width > 0
+        assert dimensions.height > 0
+    }
+}
+
+@tag("hardware")
+test "should get device surface dimensions" {
+    provide { std.sys.Host, std.Unsafe, MtDynamic, CoreFoundationSys } {
+        if !hardware_tests_enabled() { return }
+        let api = MtApi.load()?
+        defer api.close()
+        let device_array = MTDeviceList.init(api)?
+        defer device_array.release()
+        if device_array.count() == 0 { return }
+        let device = MTDevice.init(api)?
+        defer device.release(api)
+        let surface_dimensions = device.get_surface_dimensions(api)
+        assert surface_dimensions.width > 0
+        assert surface_dimensions.height > 0
+    }
+}
