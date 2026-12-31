@@ -61,16 +61,9 @@ pub const MAX_PENDING_TRIGGERS: u64 = 64
 pub const COMMAND_TIMEOUT_NS: u64 = 10_000_000_000
 
 fn same_threshold(a: Option<f32>, b: Option<f32>) -> bool {
-    match a {
-        Option.Some(left) => match b {
-            Option.Some(right) => left == right,
-            Option.None => false
-        },
-        Option.None => match b {
-            Option.Some(_) => false,
-            Option.None => true
-        }
-    }
+    let .Some(left) = a else { return b.is_none() }
+    let .Some(right) = b else { return false }
+    left == right
 }
 
 fn find_threshold(thresholds: Vec<Option<f32>>, threshold: Option<f32>) -> Option<u64> {
@@ -303,15 +296,6 @@ test "SwipeDown gesture detection" {
     ]
     let counts = count_motions(.None, motions)
     assert DirectionCounts.for_gesture(counts, .SwipeDown) == 1
-}
-
-test "Consecutive frames triggering" {
-    let event_state = create_test_event_state(.SwipeLeft, 1)
-    event_state.is_active = true
-    event_state.consecutive_frames = 2
-    assert event_state.consecutive_frames <= 2
-    event_state.consecutive_frames += 1
-    assert event_state.consecutive_frames > 2
 }
 
 test "process_frame queues a triggered event after three matching frames" {
